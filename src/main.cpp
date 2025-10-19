@@ -60,6 +60,18 @@ int main(int argc, char *argv[])
 
     std::cout << "Client connected\n";
 
+    auto const messageSize = htonl(1);
+    auto const correlationId = htonl(7);
+
+    if (send(client_fd, &messageSize, sizeof(messageSize), 0) == -1)
+    {
+        std::cerr << "Failed to send message size!\nSkipping sending correlation ID...";
+    }
+    else if (send(client_fd, &correlationId, sizeof(correlationId), 0) == -1)
+    {
+        std::cerr << "Meassage size was sent but failed to send correlation ID!\n";
+    }
+
     close(client_fd);
     close(server_fd);
     return 0;
