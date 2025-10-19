@@ -1,12 +1,162 @@
+#include <arpa/inet.h>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <netdb.h>
-#include <string>
-#include <unistd.h>
-#include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+template <typename Iter>
+std::int16_t readInt16(Iter &it, Iter end)
+{
+    if (std::distance(it, end) < 2)
+    {
+        throw std::runtime_error("Buffer underrun (int16)");
+    }
+
+    std::array<std::uint8_t, 2> result{static_cast<std::uint8_t>(*it),
+                                       static_cast<std::uint8_t>(*(it + 1))};
+    it += 2;
+
+    return ntohs(std::bit_cast<std::uint16_t>(result));
+}
+
+template <typename Iter>
+std::int32_t readInt32(Iter &it, Iter end)
+{
+    if (std::distance(it, end) < 4)
+    {
+        throw std::runtime_error("Buffer underrun (int32)");
+    }
+
+    std::array<std::uint8_t, 4> result{static_cast<std::uint8_t>(*it),
+                                       static_cast<std::uint8_t>(*(it + 1)),
+                                       static_cast<std::uint8_t>(*(it + 2)),
+                                       static_cast<std::uint8_t>(*(it + 3))};
+    it += 4;
+
+    return ntohl(std::bit_cast<std::uint32_t>(result));
+}
+
+template <typename Iter>
+uint32_t readUnsignedVarInt(Iter &it, Iter end)
+{
+    std::uint32_t value = 0;
+    int shift = 0;
+    while (true)
+    {
+        if (it == end)
+        {
+            throw std::runtime_error("Buffer underrun (varint)");
+        }
+
+        std::uint8_t byte = *it++;
+        value |= (byte & 0x7F) << shift; // extract lower 7 bits and accumulate into result
+
+        if ((byte & 0x80) == 0) // continuation bit (MSB) cleared: this is the final varint byte — lower 7 bits are data, so stop reading more bytes
+        {
+            break;
+        }
+
+        shift += 7;
+
+        if (shift > 28) // this check ensures the varint doesn't exceed 5 bytes, and each byte contributes 7 bits of data(5 * 7 = 35 bits but we only use 32), which is the maximum needed to represent a 32-bit unsigned integer
+        {
+            throw std::runtime_error("VarInt too long");
+        }
+    }
+
+    return value;
+}
+
+template <typename Iter>
+std::string readCompactString(Iter &it, Iter end)
+{
+    std::uint32_t length = readUnsignedVarInt(it, end);
+    if (length == 0)
+    {
+        return "";
+    }
+
+    if (std::distance(it, end) < static_cast<long>(length - 1))
+    {
+        throw std::runtime_error("Buffer underrun (compactString)");
+    }
+
+    std::string result(it, it + (length - 1));
+    it += (length - 1);
+
+    return result;
+}
+
+struct Tag
+{
+    std::uint32_t id;
+    std::string value;
+};
+
+template <typename Iter>
+Tag readElement(Iter &it, Iter end)
+{
+    Tag result;
+
+    result.id = readUnsignedVarInt(it, end);
+    result.value = readCompactString(it, end);
+
+    return result;
+}
+
+template <typename T, typename Iter>
+std::vector<T> readCompactArray(Iter &it, Iter end)
+{
+    std::uint32_t length = readUnsignedVarInt(it, end);
+
+    if (length == 0)
+    {
+        return {};
+    }
+
+    std::vector<T> result;
+    result.reserve(length - 1);
+
+    for (auto i = 0; i < length - 1; i++)
+    {
+        result.push_back(readElement(it, end));
+    }
+
+    return result;
+}
+
+template <typename T>
+struct KafkaRequestHeaderV2
+{
+    std::int16_t requestApiKey;
+    std::int16_t requestApiVersion;
+    std::int32_t correlationId;
+    std::string clientId;
+    std::vector<T> tagBuffer;
+};
+
+template <typename T>
+KafkaRequestHeaderV2<T> createRequestHeaderFromBuffer(std::vector<std::uint8_t> const &buffer)
+{
+    auto it = std::begin(buffer);
+    auto end = std::end(buffer);
+
+    KafkaRequestHeaderV2<T> result;
+
+    result.requestApiKey = readInt16(it, end);
+    result.requestApiVersion = readInt16(it, end);
+    result.correlationId = readInt32(it, end);
+    result.clientId = readCompactString(it, end);
+    result.tagBuffer = readCompactArray<T>(it, end);
+
+    return result;
+}
 
 int main(int argc, char *argv[])
 {
@@ -60,8 +210,14 @@ int main(int argc, char *argv[])
 
     std::cout << "Client connected\n";
 
+    std::vector<std::uint8_t> buffer(128);
+    ssize_t bytesReceived = recv(client_fd, buffer.data(), buffer.size(), MSG_WAITALL);
+    buffer.resize(bytesReceived); // shrink to actual size
+
+    auto requestHeader = createRequestHeaderFromBuffer<Tag>(buffer);
+
     auto const messageSize = htonl(1);
-    auto const correlationId = htonl(7);
+    auto const correlationId = htonl(requestHeader.correlationId);
 
     if (send(client_fd, &messageSize, sizeof(messageSize), 0) == -1)
     {
