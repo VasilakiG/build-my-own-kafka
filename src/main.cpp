@@ -76,7 +76,16 @@ uint32_t readUnsignedVarInt(Iter &it, Iter end)
 template <typename Iter>
 std::string readCompactString(Iter &it, Iter end)
 {
-    std::uint32_t length = readUnsignedVarInt(it, end);
+    std::uint32_t length = 0;
+    try
+    {
+        length = readUnsignedVarInt(it, end);
+    }
+    catch (std::runtime_error error)
+    {
+        std::cerr << "Reading unsigned variable integer failed: " << error.what();
+    }
+
     if (length == 0)
     {
         return "";
@@ -104,8 +113,15 @@ Tag readElement(Iter &it, Iter end)
 {
     Tag result;
 
-    result.id = readUnsignedVarInt(it, end);
-    result.value = readCompactString(it, end);
+    try
+    {
+        result.id = readUnsignedVarInt(it, end);
+        result.value = readCompactString(it, end);
+    }
+    catch (std::runtime_error error)
+    {
+        std::cerr << "Runtime error caught: " << error.what();
+    }
 
     return result;
 }
@@ -113,7 +129,15 @@ Tag readElement(Iter &it, Iter end)
 template <typename T, typename Iter>
 std::vector<T> readCompactArray(Iter &it, Iter end)
 {
-    std::uint32_t length = readUnsignedVarInt(it, end);
+    std::uint32_t length = 0;
+    try
+    {
+        length = readUnsignedVarInt(it, end);
+    }
+    catch (std::runtime_error error)
+    {
+        std::cerr << "Reading unsigned variable integer failed: " << error.what();
+    }
 
     if (length == 0)
     {
@@ -144,18 +168,32 @@ struct KafkaRequestHeaderV2
 template <typename T>
 KafkaRequestHeaderV2<T> createRequestHeaderFromBuffer(std::vector<std::uint8_t> const &buffer)
 {
-    auto it = std::begin(buffer);
+    auto it = std::begin(buffer) + sizeof(std::int32_t); // skips the 4 bytes from the messageSize
     auto end = std::end(buffer);
 
     KafkaRequestHeaderV2<T> result;
 
-    result.requestApiKey = readInt16(it, end);
-    result.requestApiVersion = readInt16(it, end);
-    result.correlationId = readInt32(it, end);
-    result.clientId = readCompactString(it, end);
-    result.tagBuffer = readCompactArray<T>(it, end);
+    try
+    {
+        result.requestApiKey = readInt16(it, end);
+        result.requestApiVersion = readInt16(it, end);
+        result.correlationId = readInt32(it, end);
+        result.clientId = readCompactString(it, end);
+        result.tagBuffer = readCompactArray<T>(it, end);
+    }
+    catch (std::runtime_error error)
+    {
+        std::cerr << "Runtime exception caught: " << error.what();
+    }
 
     return result;
+}
+
+std::int32_t readMessageSize(std::vector<std::uint8_t> const &buffer)
+{
+    auto it = std::begin(buffer);
+    auto end = std::end(buffer);
+    return htonl(readInt32(it, end));
 }
 
 int main(int argc, char *argv[])
@@ -210,13 +248,12 @@ int main(int argc, char *argv[])
 
     std::cout << "Client connected\n";
 
-    std::vector<std::uint8_t> buffer(128);
-    ssize_t bytesReceived = recv(client_fd, buffer.data(), buffer.size(), MSG_WAITALL);
-    buffer.resize(bytesReceived); // shrink to actual size
+    std::vector<std::uint8_t> buffer(1024);
+    ssize_t bytesReceived = recv(client_fd, buffer.data(), buffer.size(), 0);
+    auto const messageSize = readMessageSize(buffer);
 
     auto requestHeader = createRequestHeaderFromBuffer<Tag>(buffer);
 
-    auto const messageSize = htonl(1);
     auto const correlationId = htonl(requestHeader.correlationId);
 
     if (send(client_fd, &messageSize, sizeof(messageSize), 0) == -1)
